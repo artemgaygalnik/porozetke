@@ -1,0 +1,364 @@
+<!DOCTYPE html>
+<html lang="ru">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1,user-scalable=no">
+<title>AR-Сетка и 10 шкафов от центра</title>
+<style>
+*{box-sizing:border-box;margin:0;padding:0;font-family:system-ui,sans-serif}
+body{background:#111;color:#eee;display:flex;flex-direction:column;height:100dvh;overflow:hidden}
+.bar{background:#1e1e1e;padding:5px 6px;display:flex;flex-wrap:wrap;gap:4px;align-items:center;border-bottom:1px solid #333;z-index:10;font-size:12px}
+input,select,button{background:#2a2a2a;color:#fff;border:1px solid #444;border-radius:4px;padding:3px 5px;font-size:12px}
+input[type=number]{width:44px;text-align:center}
+button{cursor:pointer;background:#0d6efd;border-color:#0d6efd;font-weight:600}
+button.sec{background:#333;border-color:#555}
+button.auto{background:#198754;border-color:#198754}
+.wrap{position:relative;flex:1;overflow:hidden;display:flex;justify-content:center;align-items:center;background:#000}
+canvas{max-width:100%;max-height:100%;touch-action:none}
+video{display:none}
+.hint{position:absolute;bottom:8px;left:8px;right:8px;background:rgba(0,0,0,.65);padding:5px 8px;border-radius:4px;font-size:11px;color:#ccc;pointer-events:none;text-align:center}
+</style>
+</head>
+<body>
+
+<div class="bar">
+  <button id="btnCam">📷</button>
+  <button id="btnFile" class="sec">🖼️</button>
+  <button id="btnAuto" class="auto">🎯</button>
+  <input type="file" id="fileIn" accept="image/*" hidden>
+  <span>Рамка:</span>
+  <input type="number" id="refW" value="80">×
+  <input type="number" id="refH" value="80">
+  <span>Сетка:</span>
+  <select id="gridStep">
+    <option value="0">Выкл</option>
+    <option value="50">50</option>
+    <option value="100" selected>100</option>
+    <option value="200">200</option>
+  </select>
+  <span>Сдвиг X/Y:</span>
+  <input type="number" id="offX" value="0">
+  <input type="number" id="offY" value="0">
+  <button id="btnShot">💾</button>
+</div>
+
+<div class="bar">
+  <span>H:</span><input type="number" id="modH" value="720" title="Высота шкафов">
+  <span>← Влево (5):</span>
+  <input type="number" class="wL" value="0">
+  <input type="number" class="wL" value="0">
+  <input type="number" class="wL" value="500">
+  <input type="number" class="wL" value="800">
+  <input type="number" class="wL" value="600">
+  <span>| Вправо (5) →:</span>
+  <input type="number" class="wR" value="600">
+  <input type="number" class="wR" value="800">
+  <input type="number" class="wR" value="300">
+  <input type="number" class="wR" value="500">
+  <input type="number" class="wR" value="0">
+</div>
+
+<div class="wrap">
+  <video id="vid" autoplay playsinline></video>
+  <canvas id="cv"></canvas>
+  <div class="hint" id="hint">🔵 Центр | 🔴 Масштаб рамки | 🟡 Рычаг горизонта (поворот)</div>
+</div>
+
+<script>
+const cv = document.getElementById('cv'), ctx = cv.getContext('2d');
+const vid = document.getElementById('vid'), fileIn = document.getElementById('fileIn');
+let img = null, useCam = false, dragMode = 0, pointer = null;
+
+// rot — угол наклона горизонта в радианах (0 = строго горизонтально)
+let sq = { cx: 0.5, cy: 0.5, r: 0.08, rot: 0 };
+
+function getCorners(W, H) {
+  const rw = parseFloat(document.getElementById('refW').value) || 80;
+  const rh = parseFloat(document.getElementById('refH').value) || 80;
+  const cx = sq.cx * W, cy = sq.cy * H;
+  const rad = sq.r * Math.min(W, H);
+  const diag = Math.hypot(rw, rh);
+  const raw = Array.of({x:-rw/2,y:-rh/2},{x:rw/2,y:-rh/2},{x:rw/2,y:rh/2},{x:-rw/2,y:rh/2});
+  const scale = (rad * 2) / diag;
+  const cos = Math.cos(sq.rot), sin = Math.sin(sq.rot);
+  return raw.map(p => ({ x: cx + (p.x*cos - p.y*sin)*scale, y: cy + (p.x*sin + p.y*cos)*scale }));
+}
+
+// Координаты ручки рычага горизонта
+function getLeverPos(W, H) {
+  const cx = sq.cx * W, cy = sq.cy * H;
+  const rad = sq.r * Math.min(W, H);
+  // Выносим рычаг за пределы рамки для плавного и точного вращения
+  const leverDist = Math.max(rad + Math.max(45, W/14), Math.min(W, H) * 0.16);
+  return {
+    x: cx + Math.cos(sq.rot) * leverDist,
+    y: cy + Math.sin(sq.rot) * leverDist
+  };
+}
+
+document.getElementById('btnCam').onclick = async () => {
+  try {
+    const s = await navigator.mediaDevices.getUserMedia({video:{facingMode:'environment',width:{ideal:1920}}});
+    vid.srcObject = s; useCam = true; img = null;
+  } catch(e) { alert('Для камеры нужен HTTPS или локальный запуск'); }
+};
+
+document.getElementById('btnFile').onclick = () => fileIn.click();
+fileIn.onchange = e => {
+  const f = e.target.files.item(0); if(!f) return;
+  const r = new FileReader();
+  r.onload = ev => {
+    const i = new Image();
+    i.onload = () => { img = i; useCam = false; if(vid.srcObject) vid.srcObject.getTracks().forEach(t=>t.stop()); setTimeout(findFrame, 80); };
+    i.src = ev.target.result;
+  };
+  r.readAsDataURL(f);
+};
+
+function findFrame() {
+  if(!cv.width) return;
+  const sw = 240, sh = Math.round(sw * (cv.height / cv.width));
+  const tmp = document.createElement('canvas'); tmp.width = sw; tmp.height = sh;
+  const tctx = tmp.getContext('2d');
+  if(useCam && vid.readyState >= 2) tctx.drawImage(vid, 0, 0, sw, sh);
+  else if(img) tctx.drawImage(img, 0, 0, sw, sh);
+  else return;
+
+  const d = tctx.getImageData(0, 0, sw, sh).data;
+  const gray = new Float32Array(sw * sh);
+  for(let i=0; i<sw*sh; i++) gray.fill(0.299*d.at(i*4) + 0.587*d.at(i*4+1) + 0.114*d.at(i*4+2), i, i+1);
+
+  const x0 = Math.floor(sw*0.2), x1 = Math.floor(sw*0.8);
+  const y0 = Math.floor(sh*0.2), y1 = Math.floor(sh*0.8);
+  let grads = Array.of(), maxG = 0;
+
+  for(let y=y0; y<y1; y++) {
+    for(let x=x0; x<x1; x++) {
+      let idx = y*sw + x;
+      let g = Math.abs(gray.at(idx+1) - gray.at(idx-1)) + Math.abs(gray.at(idx+sw) - gray.at(idx-sw));
+      if(g > maxG) maxG = g;
+      grads.push({x, y, g});
+    }
+  }
+
+  let minX=sw, maxX=0, minY=sh, maxY=0, count=0;
+  const thresh = maxG * 0.45;
+  grads.forEach(p => {
+    if(p.g >= thresh) {
+      if(p.x < minX) minX = p.x; if(p.x > maxX) maxX = p.x;
+      if(p.y < minY) minY = p.y; if(p.y > maxY) maxY = p.y;
+      count++;
+    }
+  });
+
+  if(count > 10 && (maxX - minX) > 12 && (maxY - minY) > 12) {
+    const rw = parseFloat(document.getElementById('refW').value) || 80;
+    const rh = parseFloat(document.getElementById('refH').value) || 80;
+    const cxPx = ((minX + maxX) / 2) / sw * cv.width;
+    const cyPx = ((minY + maxY) / 2) / sh * cv.height;
+    const tlPx = { x: minX / sw * cv.width, y: minY / sh * cv.height };
+    sq.cx = cxPx / cv.width; sq.cy = cyPx / cv.height;
+    sq.r = Math.hypot(tlPx.x - cxPx, tlPx.y - cyPx) / Math.min(cv.width, cv.height);
+    sq.rot = Math.atan2(tlPx.y - cyPx, tlPx.x - cxPx) - Math.atan2(-rh, -rw);
+  }
+}
+document.getElementById('btnAuto').onclick = findFrame;
+
+document.getElementById('btnShot').onclick = () => {
+  render(false);
+  const a = document.createElement('a');
+  a.download = 'razmetka_' + Date.now() + '.png';
+  a.href = cv.toDataURL('image/png');
+  a.click();
+};
+
+function drawBox(mapPt, x, y, w, h, W) {
+  const p1 = mapPt(x, y), p2 = mapPt(x + w, y);
+  const p3 = mapPt(x + w, y + h), p4 = mapPt(x, y + h);
+
+  ctx.fillStyle = 'rgba(0, 230, 118, 0.14)';
+  ctx.strokeStyle = '#00e676';
+  ctx.lineWidth = Math.max(2, W/450);
+  ctx.beginPath();
+  ctx.moveTo(p1.x,p1.y); ctx.lineTo(p2.x,p2.y); ctx.lineTo(p3.x,p3.y); ctx.lineTo(p4.x,p4.y);
+  ctx.closePath(); ctx.fill(); ctx.stroke();
+
+  const cx = (p1.x+p2.x+p3.x+p4.x)/4, cy = (p1.y+p2.y+p3.y+p4.y)/4;
+  const label = `${w}×${h}`;
+  const tw = ctx.measureText(label).width + 8;
+  ctx.fillStyle = 'rgba(0,0,0,0.7)';
+  ctx.fillRect(cx - tw/2, cy - 10, tw, 20);
+  ctx.fillStyle = '#fff';
+  ctx.fillText(label, cx, cy);
+}
+
+function drawMagnifier(targetPt, W) {
+  const magR = Math.max(55, W/12);
+  const lx = targetPt.x < W/2 ? W - magR - 15 : magR + 15, ly = magR + 15;
+  ctx.save();
+  ctx.beginPath(); ctx.arc(lx, ly, magR, 0, Math.PI*2); ctx.clip();
+  ctx.drawImage(cv, targetPt.x - magR/2.5, targetPt.y - magR/2.5, magR*0.8, magR*0.8, lx - magR, ly - magR, magR*2, magR*2);
+  ctx.strokeStyle = '#ffeb3b'; ctx.lineWidth = 2;
+  ctx.beginPath(); ctx.moveTo(lx-15,ly); ctx.lineTo(lx+15,ly); ctx.moveTo(lx,ly-15); ctx.lineTo(lx,ly+15); ctx.stroke();
+  ctx.restore();
+  ctx.beginPath(); ctx.arc(lx, ly, magR, 0, Math.PI*2); ctx.strokeStyle='#fff'; ctx.lineWidth=3; ctx.stroke();
+}
+
+function render(showUI = true) {
+  let W = 800, H = 600;
+  if(useCam && vid.videoWidth) { W = vid.videoWidth; H = vid.videoHeight; }
+  else if(img) { W = img.width; H = img.height; }
+  if(cv.width !== W || cv.height !== H) { cv.width = W; cv.height = H; }
+
+  ctx.clearRect(0,0,W,H);
+  if(useCam && vid.readyState >= 2) ctx.drawImage(vid, 0, 0, W, H);
+  else if(img) ctx.drawImage(img, 0, 0, W, H);
+  else {
+    ctx.fillStyle = '#181818'; ctx.fillRect(0,0,W,H);
+    ctx.fillStyle = '#555'; ctx.font = '20px sans-serif'; ctx.textAlign = 'center';
+    ctx.fillText('Нажми 📷 для камеры или 🖼️ для фото', W/2, H/2);
+  }
+
+  const rw = parseFloat(document.getElementById('refW').value) || 80;
+  const rh = parseFloat(document.getElementById('refH').value) || 80;
+  const ox = parseFloat(document.getElementById('offX').value) || 0;
+  const oy = parseFloat(document.getElementById('offY').value) || 0;
+  const step = parseFloat(document.getElementById('gridStep').value) || 0;
+  const modH = parseFloat(document.getElementById('modH').value) || 720;
+
+  const dst = getCorners(W, H);
+  const origin = { x: sq.cx * W, y: sq.cy * H };
+  const vx = { x: (dst.at(1).x - dst.at(0).x) / rw, y: (dst.at(1).y - dst.at(0).y) / rw };
+  const vy = { x: (dst.at(3).x - dst.at(0).x) / rh, y: (dst.at(3).y - dst.at(0).y) / rh };
+  const mapPt = (x, y) => ({ x: origin.x + vx.x * x + vy.x * y, y: origin.y + vx.y * x + vy.y * y });
+
+  // 1. Координатная сетка вокруг центра рамки
+  if(step > 0) {
+    const pxPerUnit = Math.hypot(vx.x, vx.y);
+    const maxSpan = Math.ceil(Math.hypot(W, H) / (pxPerUnit * step)) + 1;
+    const far = maxSpan * step;
+
+    ctx.font = `${Math.max(10, Math.round(W/85))}px sans-serif`;
+    ctx.textAlign = 'left'; ctx.textBaseline = 'bottom';
+
+    for(let i = -maxSpan; i <= maxSpan; i++) {
+      const pos = i * step;
+      const isMain = i === 0;
+      ctx.strokeStyle = isMain ? 'rgba(255, 235, 59, 0.85)' : 'rgba(255, 255, 255, 0.25)';
+      ctx.lineWidth = isMain ? 1.5 : 1;
+
+      let a = mapPt(pos, -far), b = mapPt(pos, far);
+      ctx.beginPath(); ctx.moveTo(a.x, a.y); ctx.lineTo(b.x, b.y); ctx.stroke();
+
+      let c = mapPt(-far, pos), d = mapPt(far, pos);
+      ctx.beginPath(); ctx.moveTo(c.x, c.y); ctx.lineTo(d.x, d.y); ctx.stroke();
+
+      if(i !== 0 && i % 2 === 0) {
+        ctx.fillStyle = 'rgba(255,255,255,0.8)';
+        let lx = mapPt(pos, 0), ly = mapPt(0, pos);
+        if(lx.x > 10 && lx.x < W-35 && lx.y > 15 && lx.y < H-10) ctx.fillText(pos, lx.x + 3, lx.y - 2);
+        if(ly.x > 10 && ly.x < W-35 && ly.y > 15 && ly.y < H-10) ctx.fillText(pos, ly.x + 3, ly.y - 2);
+      }
+    }
+  }
+
+  // 2. Эталонный квадрат
+  ctx.strokeStyle = '#ff3b30'; ctx.lineWidth = Math.max(2, W/400);
+  ctx.beginPath();
+  dst.forEach((p,i) => i ? ctx.lineTo(p.x,p.y) : ctx.moveTo(p.x,p.y));
+  ctx.closePath(); ctx.stroke();
+
+  // 3. Шкафы: 5 влево и 5 вправо от центра
+  ctx.font = `bold ${Math.max(12, Math.round(W/65))}px sans-serif`;
+  ctx.textAlign = 'center'; ctx.textBaseline = 'middle';
+
+  let curR = ox;
+  document.querySelectorAll('.wR').forEach(inp => {
+    const w = parseFloat(inp.value) || 0;
+    if(w > 0) { drawBox(mapPt, curR, oy, w, modH, W); curR += w; }
+  });
+
+  let curL = ox;
+  const leftInputs = Array.from(document.querySelectorAll('.wL')).reverse();
+  leftInputs.forEach(inp => {
+    const w = parseFloat(inp.value) || 0;
+    if(w > 0) { curL -= w; drawBox(mapPt, curL, oy, w, modH, W); }
+  });
+
+  if(showUI) {
+    const r = Math.max(10, W/70);
+    const scaleHandle = dst.at(0);
+    const leverHandle = getLeverPos(W, H);
+
+    // Штанга рычага горизонта от центра к жёлтой ручке
+    ctx.strokeStyle = '#ffeb3b';
+    ctx.lineWidth = Math.max(2.5, W/350);
+    ctx.beginPath();
+    ctx.moveTo(origin.x, origin.y);
+    ctx.lineTo(leverHandle.x, leverHandle.y);
+    ctx.stroke();
+
+    // Синяя ручка — Центр (перемещение)
+    ctx.fillStyle = dragMode === 1 ? '#fff' : '#0d6efd';
+    ctx.beginPath(); ctx.arc(origin.x, origin.y, r, 0, Math.PI*2); ctx.fill();
+    ctx.strokeStyle = '#fff'; ctx.lineWidth = 2; ctx.stroke();
+
+    // Красная ручка — Угол (только масштаб рамки)
+    ctx.fillStyle = dragMode === 2 ? '#fff' : '#ff3b30';
+    ctx.beginPath(); ctx.arc(scaleHandle.x, scaleHandle.y, r, 0, Math.PI*2); ctx.fill();
+    ctx.strokeStyle = '#fff'; ctx.lineWidth = 2; ctx.stroke();
+
+    // Жёлтая ручка — Рычаг горизонта (только вращение)
+    ctx.fillStyle = dragMode === 3 ? '#fff' : '#ffeb3b';
+    ctx.beginPath(); ctx.arc(leverHandle.x, leverHandle.y, r, 0, Math.PI*2); ctx.fill();
+    ctx.strokeStyle = '#111'; ctx.lineWidth = 2; ctx.stroke();
+
+    // Лупа при настройке масштаба или горизонта
+    if(dragMode === 2) drawMagnifier(scaleHandle, W);
+    if(dragMode === 3) drawMagnifier(leverHandle, W);
+  }
+}
+
+function loop() { render(true); requestAnimationFrame(loop); }
+requestAnimationFrame(loop);
+
+function getPx(e) {
+  const rect = cv.getBoundingClientRect();
+  const t = e.touches ? e.touches.item(0) : e;
+  return { x: (t.clientX - rect.left) / rect.width * cv.width, y: (t.clientY - rect.top) / rect.height * cv.height };
+}
+
+cv.addEventListener('pointerdown', e => {
+  const p = getPx(e); pointer = p;
+  const W = cv.width, H = cv.height;
+  const origin = { x: sq.cx * W, y: sq.cy * H };
+  const scaleHandle = getCorners(W, H).at(0);
+  const leverHandle = getLeverPos(W, H);
+  const hit = Math.max(28, W/25);
+
+  if(Math.hypot(p.x - leverHandle.x, p.y - leverHandle.y) < hit) dragMode = 3;
+  else if(Math.hypot(p.x - scaleHandle.x, p.y - scaleHandle.y) < hit) dragMode = 2;
+  else if(Math.hypot(p.x - origin.x, p.y - origin.y) < hit) dragMode = 1;
+});
+
+window.addEventListener('pointermove', e => {
+  if(!dragMode) return;
+  const p = getPx(e); pointer = p;
+  const W = cv.width, H = cv.height;
+
+  if(dragMode === 1) {
+    sq.cx = Math.max(0, Math.min(1, p.x / W));
+    sq.cy = Math.max(0, Math.min(1, p.y / H));
+  } else if(dragMode === 2) {
+    const cx = sq.cx * W, cy = sq.cy * H;
+    sq.r = Math.max(0.02, Math.hypot(p.x - cx, p.y - cy) / Math.min(W, H));
+  } else if(dragMode === 3) {
+    const cx = sq.cx * W, cy = sq.cy * H;
+    sq.rot = Math.atan2(p.y - cy, p.x - cx);
+  }
+});
+
+window.addEventListener('pointerup', () => { dragMode = 0; pointer = null; });
+</script>
+</body>
+</html>
